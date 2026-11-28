@@ -10,10 +10,9 @@ use std::path::{Path, PathBuf};
 
 const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/vatsim-italy/VATITA-GNG-Files/releases/latest";
-const MAIN_BRANCH_HASH_URL: &str =
-    "https://raw.githubusercontent.com/vatsim-italy/VATITA-GNG-Files/main/hash.txt";
-const MAIN_BRANCH_AIRAC_VERSION_URL: &str =
-    "https://raw.githubusercontent.com/vatsim-italy/VATITA-GNG-Files/main/AIRAC_VERSION.txt";
+// Files are read at the latest release tag, not main: main can move ahead (e.g. a settings tweak
+// bumps hash.txt) without a new release, and installs always come from the release.
+const RAW_FILES_BASE_URL: &str = "https://raw.githubusercontent.com/vatsim-italy/VATITA-GNG-Files";
 const APP_DATA_FOLDER_NAME: &str = "controller-pack-manager";
 const IMPORTED_SECTOR_FILES_FOLDER_NAME: &str = "imported-sector-files";
 
@@ -387,17 +386,25 @@ pub fn normalize_hash_file_content(content: &str) -> Result<String, String> {
     Ok(format!("sha256:{}", digest))
 }
 
-fn fetch_main_branch_airac_digest() -> Result<String, String> {
-    let hash_bytes = download_bytes(MAIN_BRANCH_HASH_URL)?;
-    let hash_content = String::from_utf8(hash_bytes)
-        .map_err(|error| format!("hash.txt is not valid UTF-8: {}", error))?;
-    normalize_hash_file_content(&hash_content)
+fn latest_release_tag() -> Result<String, String> {
+    Ok(fetch_latest_release(LATEST_RELEASE_API_URL)?.tag_name)
+}
+
+fn fetch_release_file(tag: &str, file_name: &str) -> Result<String, String> {
+    let bytes = download_bytes(&format!("{}/{}/{}", RAW_FILES_BASE_URL, tag, file_name))?;
+    String::from_utf8(bytes).map_err(|error| format!("{} is not valid UTF-8: {}", file_name, error))
+}
+
+fn fetch_release_airac_version(tag: &str) -> Result<String, String> {
+    parse_airac_version_file(&fetch_release_file(tag, "AIRAC_VERSION.txt")?)
+        .ok_or_else(|| "AIRAC_VERSION.txt on GitHub is empty".to_string())
 }
 
 pub fn run_get_latest_airac_release_digest() -> Result<AiracReleaseDigest, String> {
     log::info!("[AIRAC] Checking latest release digest from hash.txt...");
-    let latest_version = run_get_latest_airac_version()?;
-    let digest = fetch_main_branch_airac_digest()?;
+    let tag = latest_release_tag()?;
+    let latest_version = fetch_release_airac_version(&tag)?;
+    let digest = normalize_hash_file_content(&fetch_release_file(&tag, "hash.txt")?)?;
     log::info!(
         "[AIRAC] Latest release digest resolved: version={}, digest={}",
         latest_version, digest
@@ -424,11 +431,7 @@ pub fn run_get_latest_airac_changelog() -> Result<String, String> {
 }
 
 pub fn run_get_latest_airac_version() -> Result<String, String> {
-    let bytes = download_bytes(MAIN_BRANCH_AIRAC_VERSION_URL)?;
-    let content = String::from_utf8(bytes)
-        .map_err(|error| format!("AIRAC_VERSION.txt is not valid UTF-8: {}", error))?;
-    parse_airac_version_file(&content)
-        .ok_or_else(|| "AIRAC_VERSION.txt on GitHub is empty".to_string())
+    fetch_release_airac_version(&latest_release_tag()?)
 }
 
 fn directory_contains_airac_content(path: &Path) -> bool {
@@ -578,7 +581,10 @@ pub fn run_update_airac_version(
         .ok()
         .and_then(|content| parse_airac_version_file(&content))
         .ok_or_else(|| "downloaded release does not contain AIRAC_VERSION.txt".to_string())?;
-    let release_digest = fetch_main_branch_airac_digest()?;
+    // The hash.txt shipped in the downloaded release is what lands in LIXX and what update checks compare.
+    let release_digest = fs::read_to_string(content_root.join("hash.txt"))
+        .map_err(|error| format!("downloaded release does not contain hash.txt: {}", error))
+        .and_then(|content| normalize_hash_file_content(&content))?;
     log::info!(
         "[AIRAC] Installing release: version={}, release_digest={}",
         latest_version, release_digest

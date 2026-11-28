@@ -30,6 +30,12 @@ pub fn run() {
         )
         .setup(|app| {
             app.handle().remove_menu()?;
+            // Release builds have no console, so panics would vanish; send them to the log file.
+            let default_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                log::error!("panic: {}", info);
+                default_hook(info);
+            }));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
